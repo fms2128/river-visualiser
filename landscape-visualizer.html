@@ -7,6 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap" rel="stylesheet">
   <style>
     * {
       margin: 0;
@@ -854,7 +855,7 @@
         // Height mode
         lowColor: '#516a85',
         midColor: '#8b7355',
-        highColor: '#e6c56b',
+        highColor: '#f5edd6',
         // Slope mode
         slopeAngle: 0.0,  // Rotation angle in degrees (0-360)
         // Iridescent mode
@@ -903,6 +904,21 @@
       scene: {
         backgroundColor: '#ffffff'
       }
+    };
+
+    const URL_PARAMS = new URLSearchParams(window.location.search);
+    const STACKED_CEILINGS_MODE = URL_PARAMS.get('stackedCeilings') === '1';
+    const HIDE_UI_MODE = URL_PARAMS.get('hideUI') === '1' || STACKED_CEILINGS_MODE;
+    const STACKED_CEILINGS_CONFIG = {
+      ceilings: [0.45, 0.72, 1.00],
+      floors: [0.15, 0.15, 0.08],
+      heightScales: [1.00, 2.60, 3.40],
+      yOffsets: [-8.2, -6.0, -2.9],
+      gradientProfiles: [
+        { bias: 2.2, contrast: 1.15 },  // Bottom: strongly low/blue weighted
+        { bias: 0.0, contrast: 1.0 },   // Middle: neutral transition
+        { bias: -3.2, contrast: 1.3 }   // Top: extra strong high/yellow weighting
+      ]
     };
 
     // ============================================
@@ -1339,6 +1355,8 @@
         this.heightmap = heightmap;
         this.texture = null;
         this.mode = CONFIG.color.mode;
+        this.heightRemapProfile = null;
+        this.paletteOverride = null;
       }
 
       hexToRgb(hex) {
@@ -1358,20 +1376,60 @@
         };
       }
 
+      setHeightRemapProfile(profile) {
+        this.heightRemapProfile = profile || null;
+      }
+
+      setPaletteOverride(override) {
+        this.paletteOverride = override || null;
+      }
+
+      getPaletteHex() {
+        return {
+          lowColor: this.paletteOverride?.lowColor || CONFIG.color.lowColor,
+          midColor: this.paletteOverride?.midColor || CONFIG.color.midColor,
+          highColor: this.paletteOverride?.highColor || CONFIG.color.highColor
+        };
+      }
+
+      remapHeightT(t) {
+        const profile = this.heightRemapProfile;
+        if (!profile) return Math.max(0, Math.min(1, t));
+
+        let v = t;
+        const contrast = profile.contrast ?? 1.0;
+        const bias = profile.bias ?? 0.0;
+
+        // Contrast > 1 reduces middle tones, emphasizing extremes.
+        v = 0.5 + (v - 0.5) * contrast;
+        v = Math.max(0, Math.min(1, v));
+
+        // Positive bias pushes distribution toward low colors, negative toward high.
+        if (bias > 0) {
+          v = Math.pow(v, 1 + bias);
+        } else if (bias < 0) {
+          v = 1 - Math.pow(1 - v, 1 + Math.abs(bias));
+        }
+
+        return Math.max(0, Math.min(1, v));
+      }
+
       generate() {
         const segments = this.heightmap.segments;
         const size = (segments + 1) * (segments + 1);
         const data = new Uint8Array(size * 4); // RGBA
 
         if (this.mode === 'height') {
-          const lowColor = this.hexToRgb(CONFIG.color.lowColor);
-          const midColor = this.hexToRgb(CONFIG.color.midColor);
-          const highColor = this.hexToRgb(CONFIG.color.highColor);
+          const palette = this.getPaletteHex();
+          const lowColor = this.hexToRgb(palette.lowColor);
+          const midColor = this.hexToRgb(palette.midColor);
+          const highColor = this.hexToRgb(palette.highColor);
           const range = this.heightmap.maxHeight - this.heightmap.minHeight;
 
           for (let i = 0; i < size; i++) {
             const h = this.heightmap.data[i];
-            const t = range > 0 ? (h - this.heightmap.minHeight) / range : 0;
+            const normalized = range > 0 ? (h - this.heightmap.minHeight) / range : 0;
+            const t = this.remapHeightT(normalized);
 
             let color;
             if (t < 0.5) {
@@ -1516,11 +1574,12 @@
 
         // Fallback: compute color directly
         if (this.mode === 'height') {
-          const t = normalizedHeight;
+          const t = this.remapHeightT(normalizedHeight);
 
-          const lowColor = this.hexToRgb(CONFIG.color.lowColor);
-          const midColor = this.hexToRgb(CONFIG.color.midColor);
-          const highColor = this.hexToRgb(CONFIG.color.highColor);
+          const palette = this.getPaletteHex();
+          const lowColor = this.hexToRgb(palette.lowColor);
+          const midColor = this.hexToRgb(palette.midColor);
+          const highColor = this.hexToRgb(palette.highColor);
 
           if (t < 0.5) {
             return this.lerpColor(lowColor, midColor, t * 2);
@@ -2414,6 +2473,7 @@
       constructor(renderer, config) {
         this.config = config;
         this.renderer = renderer;
+        this.orthoFrustumSize = 25;
 
         const aspect = window.innerWidth / window.innerHeight;
 
@@ -2422,12 +2482,11 @@
         this.perspectiveCamera.position.set(20, 20, 20);
 
         // Orthographic camera (for isometric)
-        const frustumSize = 25;
         this.orthographicCamera = new THREE.OrthographicCamera(
-          -frustumSize * aspect / 2,
-          frustumSize * aspect / 2,
-          frustumSize / 2,
-          -frustumSize / 2,
+          -this.orthoFrustumSize * aspect / 2,
+          this.orthoFrustumSize * aspect / 2,
+          this.orthoFrustumSize / 2,
+          -this.orthoFrustumSize / 2,
           0.1,
           1000
         );
@@ -2481,12 +2540,52 @@
         return this.activeCamera;
       }
 
+      setOrthographicFrustumSize(size) {
+        this.orthoFrustumSize = Math.max(1, size);
+      }
+
+      frameBoxInOrthographic(box, padding = 1.2) {
+        if (!box || box.isEmpty()) return;
+
+        const center = new THREE.Vector3();
+        const size = new THREE.Vector3();
+        box.getCenter(center);
+        box.getSize(size);
+
+        const radius = Math.max(0.001, size.length() * 0.5);
+        const aspect = window.innerWidth / window.innerHeight;
+        const safeAspect = Math.max(aspect, 0.001);
+        const halfHeight = safeAspect < 1
+          ? (radius * padding) / safeAspect
+          : radius * padding;
+
+        this.setOrthographicFrustumSize(halfHeight * 2);
+
+        const viewDir = this.orthographicCamera.position.clone().sub(this.controls.target);
+        if (viewDir.lengthSq() < 1e-6) {
+          viewDir.set(1, 1, 1);
+        }
+        viewDir.normalize();
+
+        const distance = Math.max(40, radius * 4.0);
+        this.controls.target.copy(center);
+        this.orthographicCamera.position.copy(center).addScaledVector(viewDir, distance);
+        this.orthographicCamera.lookAt(center);
+        this.orthographicCamera.far = Math.max(1000, distance * 4);
+        this.orthographicCamera.updateProjectionMatrix();
+        this.controls.update();
+      }
+
       setAutoRotate(enabled) {
         this.controls.autoRotate = enabled;
       }
 
       setRotateSpeed(speed) {
         this.controls.autoRotateSpeed = speed;
+      }
+
+      setZoomEnabled(enabled) {
+        this.controls.enableZoom = enabled;
       }
 
       update(delta) {
@@ -2508,11 +2607,10 @@
         this.perspectiveCamera.aspect = aspect;
         this.perspectiveCamera.updateProjectionMatrix();
 
-        const frustumSize = 25;
-        this.orthographicCamera.left = -frustumSize * aspect / 2;
-        this.orthographicCamera.right = frustumSize * aspect / 2;
-        this.orthographicCamera.top = frustumSize / 2;
-        this.orthographicCamera.bottom = -frustumSize / 2;
+        this.orthographicCamera.left = -this.orthoFrustumSize * aspect / 2;
+        this.orthographicCamera.right = this.orthoFrustumSize * aspect / 2;
+        this.orthographicCamera.top = this.orthoFrustumSize / 2;
+        this.orthographicCamera.bottom = -this.orthoFrustumSize / 2;
         this.orthographicCamera.updateProjectionMatrix();
       }
     }
@@ -2533,6 +2631,11 @@
         this.contourLayer = null;
         this.terrainMesh = null;
         this.cameraController = null;
+        this.stackedContourLayers = [];
+        this.stackedLayerMeta = [];
+        this.stackedLegendRoot = null;
+        this.stackedLegendItems = [];
+        this.activeLegendLayer = -1;
       }
 
       init() {
@@ -2570,18 +2673,258 @@
         this.contourLayer = new ContourLayer(this.heightmap, this.colorPlane, this.scene, this.renderer);
         this.contourLayer.generate();
 
+        if (STACKED_CEILINGS_MODE) {
+          this.setupStackedCeilingLayers();
+        }
+
         // Add ambient light
         const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
         this.scene.add(ambientLight);
 
         // Setup controls
         this.setupControls();
+        if (HIDE_UI_MODE) {
+          this.hideUiOverlays();
+        }
 
         // Handle resize
         window.addEventListener('resize', () => this.onResize());
 
         // Start animation
         this.animate();
+      }
+
+      hideUiOverlays() {
+        const ids = ['controls', 'settings-cog', 'info', 'drop-overlay'];
+        ids.forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.style.display = 'none';
+        });
+      }
+
+      collectStackedLayerMaterials(group) {
+        const materials = [];
+        group.children.forEach((child) => {
+          const material = child.material;
+          if (!material || typeof material.opacity !== 'number') return;
+          materials.push({
+            material,
+            baseOpacity: material.opacity,
+            baseLineWidth: typeof material.linewidth === 'number' ? material.linewidth : 1
+          });
+        });
+        return { materials };
+      }
+
+      ensureStackedLegend() {
+        if (!STACKED_CEILINGS_MODE || this.stackedLegendRoot) return;
+
+        const legend = document.createElement('div');
+        legend.style.position = 'fixed';
+        legend.style.top = '20px';
+        legend.style.left = '20px';
+        legend.style.zIndex = '160';
+        legend.style.minWidth = '320px';
+        legend.style.color = '#2e3542';
+        legend.style.fontSize = '12px';
+        legend.style.lineHeight = '1.45';
+        legend.style.fontFamily = '"Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+
+        const title = document.createElement('div');
+        title.textContent = 'Layers of Knowledge';
+        title.style.fontWeight = '600';
+        title.style.marginBottom = '8px';
+        legend.appendChild(title);
+
+        this.stackedLegendItems = [];
+
+        const displayOrder = [2, 1, 0];
+        displayOrder.forEach((layerIndex) => {
+          const item = document.createElement('div');
+          item.style.display = 'flex';
+          item.style.alignItems = 'center';
+          item.style.gap = '8px';
+          item.style.padding = '3px 0';
+          item.style.cursor = 'default';
+          item.dataset.layerIndex = String(layerIndex);
+
+          const swatch = document.createElement('span');
+          swatch.style.width = '10px';
+          swatch.style.height = '10px';
+          swatch.style.borderRadius = '50%';
+          swatch.style.display = 'inline-block';
+          swatch.style.border = '1px solid rgba(0,0,0,0.2)';
+          const swatchColor = layerIndex === 2 ? CONFIG.color.highColor : CONFIG.color.lowColor;
+          swatch.style.background = swatchColor;
+
+          const label = document.createElement('span');
+          label.textContent = [
+            'System of Records',
+            'Documents, E-Mail, Spreadsheets',
+            'Expert Knowledge'
+          ][layerIndex];
+
+          item.appendChild(swatch);
+          item.appendChild(label);
+          item.addEventListener('mouseenter', () => this.setStackedLegendHighlight(layerIndex));
+          item.addEventListener('mouseleave', () => this.setStackedLegendHighlight(-1));
+
+          legend.appendChild(item);
+          this.stackedLegendItems[layerIndex] = item;
+        });
+
+        const legendHint = document.createElement('div');
+        legendHint.style.marginTop = '10px';
+        legendHint.style.paddingTop = '6px';
+        legendHint.innerHTML = `
+          <div style="display:flex;gap:10px;align-items:center;">
+            <span style="display:inline-flex;align-items:center;gap:6px;">
+              <span style="width:10px;height:10px;border-radius:50%;background:${CONFIG.color.lowColor};display:inline-block;border:1px solid rgba(0,0,0,0.2);"></span>
+              Documented
+            </span>
+            <span style="display:inline-flex;align-items:center;gap:6px;">
+              <span style="width:10px;height:10px;border-radius:50%;background:${CONFIG.color.highColor};display:inline-block;border:1px solid rgba(0,0,0,0.2);"></span>
+              Undocumented
+            </span>
+          </div>`;
+        legend.appendChild(legendHint);
+
+        document.body.appendChild(legend);
+        this.stackedLegendRoot = legend;
+      }
+
+      setStackedLegendHighlight(layerIndex) {
+        this.activeLegendLayer = layerIndex;
+
+        this.stackedLayerMeta.forEach((meta, idx) => {
+          const isActive = layerIndex === -1 || idx === layerIndex;
+          meta.materials.forEach((entry) => {
+            entry.material.opacity = isActive ? Math.min(1, entry.baseOpacity * 1.2) : entry.baseOpacity * 0.2;
+            if (typeof entry.material.linewidth === 'number') {
+              entry.material.linewidth = isActive ? entry.baseLineWidth * 1.8 : entry.baseLineWidth * 0.9;
+            }
+            entry.material.needsUpdate = true;
+          });
+        });
+
+        this.stackedLegendItems.forEach((item, idx) => {
+          const selected = layerIndex === idx;
+          item.style.opacity = selected || layerIndex === -1 ? '1' : '0.45';
+          item.style.fontWeight = selected ? '600' : '400';
+        });
+      }
+
+      setupStackedCeilingLayers() {
+        if (this.terrainMesh) this.terrainMesh.setVisible(false);
+        if (this.metallicSurface) this.metallicSurface.setVisibility(false);
+        if (this.contourLayer) this.contourLayer.setVisible(false);
+        this.stackedLayerMeta = [];
+
+        this.stackedContourLayers.forEach((entry) => {
+          if (entry?.contourLayer?.group) {
+            this.scene.remove(entry.contourLayer.group);
+          }
+        });
+        this.stackedContourLayers = [];
+
+        const createSourceHeightmap = () => {
+          const source = new Heightmap(CONFIG.terrain.size, CONFIG.terrain.segments);
+          if (CONFIG.terrain.mode === 'image' && CONFIG.terrain.imageData) {
+            source.loadFromImage(CONFIG.terrain.imageData, CONFIG.terrain.imageHeightScale);
+          } else if (CONFIG.terrain.mode === 'sculpted') {
+            source.generateSculpted(CONFIG.terrain.sculpted);
+          } else {
+            source.generate(CONFIG.terrain);
+          }
+          return source;
+        };
+
+        const buildCeilingClampedHeightmap = (baseHeightmap, floor, ceiling, heightScale) => {
+          const hm = new Heightmap(baseHeightmap.size, baseHeightmap.segments);
+          hm.data = new Float32Array(baseHeightmap.data.length);
+
+          const baseMin = baseHeightmap.minHeight;
+          const baseMax = baseHeightmap.maxHeight;
+          const baseRange = baseMax - baseMin;
+
+          let newMin = Infinity;
+          let newMax = -Infinity;
+
+          for (let i = 0; i < baseHeightmap.data.length; i++) {
+            const normalized = baseRange > 0
+              ? (baseHeightmap.data[i] - baseMin) / baseRange
+              : 0;
+            const clamped = Math.max(floor, Math.min(ceiling, normalized));
+            const clampedHeight = clamped * baseRange + baseMin;
+            const h = baseMin + (clampedHeight - baseMin) * heightScale;
+            hm.data[i] = h;
+
+            if (h < newMin) newMin = h;
+            if (h > newMax) newMax = h;
+          }
+
+          hm.minHeight = newMin;
+          hm.maxHeight = newMax;
+          return hm;
+        };
+
+        const sourceHeightmap = createSourceHeightmap();
+
+        STACKED_CEILINGS_CONFIG.ceilings.forEach((ceiling, index) => {
+          const hm = buildCeilingClampedHeightmap(
+            sourceHeightmap,
+            STACKED_CEILINGS_CONFIG.floors[index] ?? CONFIG.terrain.levelFloor,
+            ceiling,
+            STACKED_CEILINGS_CONFIG.heightScales[index] ?? 1.0
+          );
+
+          const cp = new ColorPlane(hm);
+          cp.setHeightRemapProfile(STACKED_CEILINGS_CONFIG.gradientProfiles[index] ?? null);
+          if (index === 2) {
+            cp.setPaletteOverride({
+              midColor: CONFIG.color.highColor
+            });
+          }
+          cp.generate();
+
+          const contour = new ContourLayer(hm, cp, this.scene, this.renderer);
+          contour.generate();
+          contour.group.position.y = STACKED_CEILINGS_CONFIG.yOffsets[index];
+          contour.group.updateMatrixWorld(true);
+
+          const layerMeta = this.collectStackedLayerMaterials(contour.group);
+
+          this.stackedContourLayers.push({
+            heightmap: hm,
+            colorPlane: cp,
+            contourLayer: contour
+          });
+          this.stackedLayerMeta.push(layerMeta);
+        });
+
+        this.frameStackedLayersInView();
+
+        // Stacked-ceilings presentation mode:
+        // no mouse zoom, auto-rotate on, half of default speed.
+        this.cameraController.setZoomEnabled(false);
+        this.cameraController.setAutoRotate(true);
+        this.cameraController.setRotateSpeed(CONFIG.camera.rotateSpeed * 0.5);
+        this.ensureStackedLegend();
+        this.setStackedLegendHighlight(-1);
+      }
+
+      frameStackedLayersInView() {
+        if (!this.stackedContourLayers.length) return;
+
+        const bounds = new THREE.Box3();
+        this.stackedContourLayers.forEach((entry) => {
+          if (entry?.contourLayer?.group) {
+            bounds.expandByObject(entry.contourLayer.group);
+          }
+        });
+
+        if (bounds.isEmpty()) return;
+        this.cameraController.frameBoxInOrthographic(bounds, 1.35);
       }
 
       regenerateTerrain() {
@@ -3223,6 +3566,9 @@
 
         this.renderer.setSize(width, height);
         this.cameraController.onResize(width, height);
+        if (STACKED_CEILINGS_MODE) {
+          this.frameStackedLayersInView();
+        }
       }
 
       animate() {
